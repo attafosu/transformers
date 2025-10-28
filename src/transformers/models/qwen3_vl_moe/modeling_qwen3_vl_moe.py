@@ -71,8 +71,10 @@ class Qwen3VLMoeTextExperts(nn.Module):
         self.intermediate_size = config.moe_intermediate_size
         self.hidden_size = config.hidden_size
         self.expert_dim = self.intermediate_size
-        self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_size, 2 * self.expert_dim))
-        self.down_proj = nn.Parameter(torch.empty((self.num_experts, self.expert_dim, self.hidden_size)))
+        #self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_size, 2 * self.expert_dim))
+        self.gate_up_projs = nn.ModuleList([nn.Linear(self.hidden_size, 2 * self.expert_dim, bias=False) for _ in range(self.num_experts)])
+        #self.down_proj = nn.Parameter(torch.empty((self.num_experts, self.expert_dim, self.hidden_size)))
+        self.down_projs = nn.ModuleList([nn.Linear(self.expert_dim, self.hidden_size, bias=False) for _ in range(self.num_experts)])
         self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(
@@ -105,19 +107,21 @@ class Qwen3VLMoeTextExperts(nn.Module):
                 with torch.no_grad():
                     _, token_idx = torch.where(expert_mask[expert_idx[0]])
                 current_state = hidden_states[token_idx]
-                gate_up = current_state @ self.gate_up_proj[expert_idx]
+                gate_up = self.gate_up_projs[expert_idx](current_state)
                 gate, up = gate_up.chunk(2, dim=-1)
                 gated_output = up * self.act_fn(gate)
-                out = gated_output @ self.down_proj[expert_idx]
+                out = self.down_projs[expert_idx](gated_output)
                 weighted_output = out[0] * routing_weights[token_idx, expert_idx, None]
                 next_states.index_add_(0, token_idx, weighted_output.to(hidden_states.dtype))
             next_states = next_states.view(batch_size, -1, self.hidden_size)
         else:
             hidden_states = hidden_states.repeat(self.num_experts, 1)
             hidden_states = hidden_states.view(self.num_experts, -1, self.hidden_size)
-            gate_up = torch.bmm(hidden_states, self.gate_up_proj)
+            #gate_up = torch.bmm(hidden_states, self.gate_up_proj)
+            gate_up = torch.stack([proj(hidden_states[i]) for i, proj in enumerate(self.gate_up_projs)])
             gate, up = gate_up.chunk(2, dim=-1)  # not supported for DTensors
-            next_states = torch.bmm((up * self.act_fn(gate)), self.down_proj)
+            #next_states = torch.bmm((up * self.act_fn(gate)), self.down_proj)
+            next_states = torch.stack([proj(up[i] * self.act_fn(gate[i])) for i, proj in enumerate(self.down_projs)])
             next_states = next_states.reshape(self.num_experts, batch_size, -1, self.hidden_size)
             next_states = (
                 next_states * routing_weights.transpose(0, 1).view(self.num_experts, batch_size, -1)[..., None]
@@ -390,9 +394,9 @@ class Qwen3VLMoePreTrainedModel(PreTrainedModel):
             std = self.config.initializer_range
         else:
             std = getattr(self.config.get_text_config(), "initializer_range", 0.02)
-        if isinstance(module, Qwen3VLMoeTextExperts):
-            module.gate_up_proj.data.normal_(mean=0.0, std=std)
-            module.down_proj.data.normal_(mean=0.0, std=std)
+        #if isinstance(module, Qwen3VLMoeTextExperts):
+        #    module.gate_up_proj.data.normal_(mean=0.0, std=std)
+        #    module.down_proj.data.normal_(mean=0.0, std=std)
 
 
 class Qwen3VLMoeVisionMLP(nn.Module):
